@@ -33,9 +33,10 @@ as failing until some run succeeds.
 Any failure exits non-zero and is reported to Discord, once and then once a
 day while the same failure continues; a "recovered" message follows once the
 checks are clean and nothing is pending. Errors while only *checking*
-(upstream lookups, the pending-run lookup) are usually a network or GitHub
-blip, so they're reported only after CHECK_ALERT_AFTER in a row; a failed
-dispatch or sync run is reported at once.
+(any lookup: upstream commits, the sync's runs and commits, including waiting
+on a run just dispatched) are usually a network or GitHub blip, so they're
+reported only after CHECK_ALERT_AFTER in a row; a failed dispatch or a sync run
+that finishes unsuccessfully is reported at once.
 
 Secrets are files, read from $CREDENTIALS_DIRECTORY (systemd LoadCredential):
 
@@ -56,6 +57,7 @@ Plain settings, from the environment (EnvironmentFile= in the service):
   gamedata-watch.py --test-notify  send a test message to Discord and exit
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -181,6 +183,12 @@ class Discord:
 # ---------------------------------------------------------------- GitHub
 
 def request(method: str, url: str, token: str | None = None, body: dict | None = None):
+    """Errors become WatchError. Those from a GET -- every lookup: upstream
+    commits, the sync's runs and commits -- are marked check-only, so a brief
+    outage is reported only if it persists; the POST (the dispatch) isn't.
+    After a dispatch that's safe because the sync stays pending: if waiting
+    on its run fails, the next check reads the run's real result."""
+    check = method == "GET"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT,
                "X-GitHub-Api-Version": "2022-11-28"}
     if token:
@@ -199,9 +207,14 @@ def request(method: str, url: str, token: str | None = None, body: dict | None =
             detail = f"rate limited until {when} -- {detail}"
         elif e.code == 401:
             detail = f"bad credentials (token expired or revoked?) -- {detail}"
-        raise WatchError(f"{method} {url} -> HTTP {e.code}: {detail}") from None
+        raise WatchError(f"{method} {url} -> HTTP {e.code}: {detail}", check) from None
     except urllib.error.URLError as e:
-        raise WatchError(f"{method} {url} -> {e.reason}") from None
+        raise WatchError(f"{method} {url} -> {e.reason}", check) from None
+    except (OSError, http.client.HTTPException) as e:
+        # urllib wraps only a failure to connect in URLError; a timeout or a
+        # dropped connection while waiting for or reading the reply arrives
+        # raw (TimeoutError, ConnectionResetError, RemoteDisconnected, ...).
+        raise WatchError(f"{method} {url} -> {type(e).__name__}: {e}", check) from None
 
 
 def latest_commits() -> dict:
@@ -306,10 +319,7 @@ def check(args, discord: Discord) -> bool:
     message may follow), False while a sync is still outstanding."""
     state_file = state_dir() / "state.json"
     state = load_state(state_file)
-    try:
-        current = latest_commits()
-    except WatchError as e:
-        raise WatchError(str(e), check=True) from None
+    current = latest_commits()
 
     if state is None:
         print("First run: recording the current upstream commits, not dispatching.")
@@ -350,10 +360,7 @@ def check(args, discord: Discord) -> bool:
               "[dry run] not checking it")
         return False
     token = github_token()
-    try:
-        run = latest_run(token, pending["since"])
-    except WatchError as e:
-        raise WatchError(str(e), check=True) from None
+    run = latest_run(token, pending["since"])
     if run and run["status"] != "completed":
         print(f"Sync pending; run {run['html_url']} is still {run['status']}.")
         return False
@@ -398,8 +405,15 @@ def sync(discord: Discord, state_file: Path, current: dict, changed: list, attem
                          f"finished '{conclusion}': {run['html_url']}.{retry}")
 
     write_json(state_file, {"commits": current})
-    commit = sync_commit(token, started)
-    if commit:
+    try:
+        commit = sync_commit(token, started)
+    except WatchError as e:
+        print(f"WARNING: couldn't look up the sync's commit: {e}", file=sys.stderr)
+        commit = False
+    if commit is False:
+        result = "Run succeeded (couldn't look up its commit)."
+        colour = COLOUR_OK
+    elif commit:
         result = f"Synced: [`{commit['sha'][:7]}`]({commit['html_url']}) — processing workflows follow from that commit."
         colour = COLOUR_OK
     else:
