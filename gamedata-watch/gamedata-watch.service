@@ -1,0 +1,33 @@
+[Unit]
+Description=Dispatch ArknightsGuideAssets' JSON sync when upstream game data changes
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/gamedata-watch/gamedata-watch.py
+
+# A throwaway user allocated per run: no home directory, no access to any
+# real account's files (git config, gh login, SSH keys).
+DynamicUser=yes
+# Kept across runs at /var/lib/gamedata-watch, readable only by the service.
+StateDirectory=gamedata-watch
+# Root-owned token file, handed to this service only, at
+# $CREDENTIALS_DIRECTORY/token.
+LoadCredential=token:/etc/gamedata-watch/token
+
+# Hardening: the script only needs the network and its state directory.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=

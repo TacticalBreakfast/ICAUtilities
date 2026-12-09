@@ -1,0 +1,11 @@
+[Unit]
+Description=Check upstream game data every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+# Run once soon after boot too, in case the box was down through a patch.
+OnBootSec=2min
+
+[Install]
+WantedBy=timers.target
