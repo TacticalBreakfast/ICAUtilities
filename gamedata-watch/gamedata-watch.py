@@ -14,16 +14,28 @@ already triggers on the sync's commit.
             ArknightsGuideAssets' runs and commits: with the token.
   writes    one workflow dispatch, with a fine-grained token (TacticalBreakfast,
             ArknightsGuideAssets only, Actions: read and write)
-  state     the last-seen commit ids, in $STATE_DIRECTORY/state.json
+  state     $STATE_DIRECTORY/state.json: the last-seen commit ids, plus a
+            pending sync while one hasn't succeeded yet; failure.json: the
+            failure being tracked for notifications
   log       stdout/stderr (the systemd journal). Quiet when nothing changed.
   Discord   optional; posts when upstream changes, with the sync run's result,
             and on any failure. Off unless a webhook URL is configured.
 
-The first run only records the current commits. State is saved as soon as a
-dispatch succeeds -- before waiting for the run -- so a crash while waiting
-can't dispatch twice; a failed dispatch saves nothing and is retried on the
-next run. Any failure exits non-zero and is reported to Discord -- once, then
-once a day while the same failure continues, then a "recovered" message.
+The first run only records the current commits. A failed dispatch saves
+nothing, so the next run tries again. Once a dispatch succeeds the commits are
+saved with the sync marked pending -- before waiting for the run, so a crash
+while waiting can't dispatch twice -- and the mark is cleared only when a sync
+run succeeds. While a sync is pending, each run checks the workflow's newest
+run: still going, wait; succeeded (ours, a manual one or the weekly backstop),
+done; failed, dispatch again, up to MAX_SYNC_ATTEMPTS in all, then report it
+as failing until some run succeeds.
+
+Any failure exits non-zero and is reported to Discord, once and then once a
+day while the same failure continues; a "recovered" message follows once the
+checks are clean and nothing is pending. Errors while only *checking*
+(upstream lookups, the pending-run lookup) are usually a network or GitHub
+blip, so they're reported only after CHECK_ALERT_AFTER in a row; a failed
+dispatch or sync run is reported at once.
 
 Secrets are files, read from $CREDENTIALS_DIRECTORY (systemd LoadCredential):
 
@@ -71,6 +83,11 @@ SYNC_COMMIT_PREFIX = "Auto-sync"
 RUN_APPEAR_TIMEOUT = 180   # seconds for the dispatched run to show up
 RUN_FINISH_TIMEOUT = 2400  # seconds for it to finish
 POLL_INTERVAL = 20
+# Dispatches per upstream change, the first included, before giving up and
+# leaving it to a manual run or the weekly backstop.
+MAX_SYNC_ATTEMPTS = 2
+# Consecutive check-only failures before they're reported (~30 minutes).
+CHECK_ALERT_AFTER = 3
 
 API = "https://api.github.com"
 USER_AGENT = "gamedata-watch (+https://github.com/TacticalBreakfast/ICAUtilities)"
@@ -82,7 +99,12 @@ COLOUR_INFO, COLOUR_OK, COLOUR_WARN, COLOUR_FAIL = 0x3498DB, 0x2ECC71, 0xF1C40F,
 
 
 class WatchError(Exception):
-    """A failure to report: logged, sent to Discord, exit 1."""
+    """A failure to report: logged, sent to Discord, exit 1. `check` marks one
+    raised while only checking, which is reported only if it persists."""
+
+    def __init__(self, message: str, check: bool = False):
+        super().__init__(message)
+        self.check = check
 
 
 # ---------------------------------------------------------------- settings
@@ -234,6 +256,14 @@ def wait_for_run(token: str, run: dict) -> dict:
     return run
 
 
+def latest_run(token: str, since: str) -> dict | None:
+    """The workflow's newest run created since `since` (any trigger), or None."""
+    q = urllib.parse.urlencode({"branch": TARGET_REF, "created": f">={since}", "per_page": 1})
+    _, body = request("GET", f"{API}/repos/{TARGET}/actions/workflows/{WORKFLOW}/runs?{q}", token)
+    runs = body.get("workflow_runs") or []
+    return runs[0] if runs else None
+
+
 def sync_commit(token: str, since: datetime) -> dict | None:
     """The commit the sync pushed, if it pushed one."""
     q = urllib.parse.urlencode({"sha": TARGET_REF, "since": iso(since), "per_page": 20})
@@ -263,50 +293,111 @@ def write_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
-def check(args, discord: Discord) -> None:
+def load_state(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    state = json.loads(path.read_text())
+    # The first version stored the commit ids alone.
+    return state if "commits" in state else {"commits": state}
+
+
+def check(args, discord: Discord) -> bool:
+    """One run. Returns True if nothing is left pending (so a 'recovered'
+    message may follow), False while a sync is still outstanding."""
     state_file = state_dir() / "state.json"
-    seen = json.loads(state_file.read_text()) if state_file.is_file() else None
-    current = latest_commits()
+    state = load_state(state_file)
+    try:
+        current = latest_commits()
+    except WatchError as e:
+        raise WatchError(str(e), check=True) from None
 
-    if seen is None:
+    if state is None:
         print("First run: recording the current upstream commits, not dispatching.")
-        if not args.dry_run:
-            write_json(state_file, current)
-        return
+        if args.dry_run:
+            if "STATE_DIRECTORY" not in os.environ:
+                print(f"[dry run] no state in {state_dir()} -- to compare with the service's, run\n"
+                      "  sudo STATE_DIRECTORY=/var/lib/private/gamedata-watch python3 "
+                      f"{sys.argv[0]} --dry-run")
+        else:
+            write_json(state_file, {"commits": current})
+        return True
 
-    changed = [p for p in PATHS if seen.get(p) != current[p]]
-    if not changed:
+    changed = [p for p in PATHS if state["commits"].get(p) != current[p]]
+    pending = state.get("pending")
+
+    if changed:
+        print("Upstream changed: " + ", ".join(f"{p} {current[p][:7]}" for p in changed))
+        if args.dry_run:
+            print(f"[dry run] would dispatch {WORKFLOW} on {TARGET}@{TARGET_REF}, then wait and report")
+            discord.send("New game data upstream", upstream_links(current, changed), COLOUR_INFO,
+                         [("Sync run", "*(dry run: not dispatched)*")])
+            print("[dry run] state not saved")
+            return True
+        # A new change starts afresh, replacing any sync still pending.
+        sync(discord, state_file, current, changed, attempt=1)
+        return True
+
+    if not pending:
         # Quiet on the routine run (every 10 minutes) so the journal shows
         # only changes, dispatches and errors; systemd still records each run.
         if args.dry_run:
             print("No upstream change.")
-        return
+        return True
 
-    links = upstream_links(current, changed)
-    print("Upstream changed: " + ", ".join(f"{p} {current[p][:7]}" for p in changed))
+    # Nothing new upstream, but the last sync hasn't succeeded yet.
     if args.dry_run:
-        print(f"[dry run] would dispatch {WORKFLOW} on {TARGET}@{TARGET_REF}, then wait and report")
-        discord.send("New game data upstream", links, COLOUR_INFO,
-                     [("Sync run", "*(dry run: not dispatched)*")])
-        print("[dry run] state not saved")
-        return
+        print(f"Sync pending since {pending['since']} ({pending['attempts']} attempt(s)); "
+              "[dry run] not checking it")
+        return False
+    token = github_token()
+    try:
+        run = latest_run(token, pending["since"])
+    except WatchError as e:
+        raise WatchError(str(e), check=True) from None
+    if run and run["status"] != "completed":
+        print(f"Sync pending; run {run['html_url']} is still {run['status']}.")
+        return False
+    if run and run["conclusion"] == "success":
+        write_json(state_file, {"commits": current})
+        print(f"Pending sync done: run {run['html_url']} succeeded.")
+        discord.send("Game data sync finished", upstream_links(current, pending["changed"]), COLOUR_OK,
+                     [("Sync run", f"[success]({run['html_url']}) (seen on a later check)")])
+        return True
+    if pending["attempts"] < MAX_SYNC_ATTEMPTS:
+        print(f"Last sync run failed; retrying (attempt {pending['attempts'] + 1} of {MAX_SYNC_ATTEMPTS}).")
+        sync(discord, state_file, current, pending["changed"], pending["attempts"] + 1, pending["since"])
+        return True
+    raise WatchError(f"the sync for upstream changes in {', '.join(pending['changed'])} failed "
+                     f"{pending['attempts']} times; not retrying again. It clears when any run of "
+                     f"{WORKFLOW} succeeds: dispatch it by hand, or wait for the weekly run"
+                     + (f". Last run: {run['html_url']}" if run else ""))
 
+
+def sync(discord: Discord, state_file: Path, current: dict, changed: list, attempt: int,
+         since: str | None = None) -> None:
+    """Dispatch the sync, wait for it and report. Raises if it fails, leaving
+    it pending; clears the pending mark if it succeeds."""
+    links = upstream_links(current, changed)
     token = github_token()
     started = datetime.now(timezone.utc) - timedelta(seconds=30)  # allow for clock skew
     dispatch(token)
-    write_json(state_file, current)
-    print(f"Dispatched {WORKFLOW} on {TARGET}@{TARGET_REF}; waiting for the run.")
+    write_json(state_file, {"commits": current, "pending": {
+        "since": since or iso(started), "attempts": attempt, "changed": changed}})
+    print(f"Dispatched {WORKFLOW} on {TARGET}@{TARGET_REF} (attempt {attempt}); waiting for the run.")
 
     run = find_run(token, started)
-    discord.send("New game data upstream", links, COLOUR_INFO,
-                 [("Sync run", f"[started]({run['html_url']}) — result to follow")])
+    title = "New game data upstream" if attempt == 1 else f"Retrying game data sync (attempt {attempt})"
+    discord.send(title, links, COLOUR_INFO, [("Sync run", f"[started]({run['html_url']}) — result to follow")])
     run = wait_for_run(token, run)
     conclusion = run.get("conclusion") or "unknown"
     print(f"Sync run {run['html_url']} finished: {conclusion}")
     if conclusion != "success":
+        retry = (" Will retry on the next check." if attempt < MAX_SYNC_ATTEMPTS
+                 else " Not retrying again.")
         raise WatchError(f"upstream changed ({', '.join(changed)}), but the sync run "
-                         f"finished '{conclusion}': {run['html_url']}")
+                         f"finished '{conclusion}': {run['html_url']}.{retry}")
 
+    write_json(state_file, {"commits": current})
     commit = sync_commit(token, started)
     if commit:
         result = f"Synced: [`{commit['sha'][:7]}`]({commit['html_url']}) — processing workflows follow from that commit."
@@ -319,10 +410,13 @@ def check(args, discord: Discord) -> None:
                  [("Sync run", f"[{conclusion}]({run['html_url']})"), ("Result", result)])
 
 
-# A failure that keeps happening (expired token, upstream folder moved, ...)
-# would otherwise alert every 10 minutes. The last one reported is kept in
-# failure.json: the same failure is reported again only once a day, and the
-# first clean run afterwards says it has recovered.
+# Failure notifications, tracked in failure.json:
+#  - a check-only error is reported once it has happened CHECK_ALERT_AFTER
+#    runs in a row (counting any failure), anything else at once;
+#  - once reported, the same failure (ignoring numbers) is repeated only once
+#    a day;
+#  - the first clean run with nothing pending clears the record, posting
+#    "recovered" only if something had been reported.
 FAILURE_REMIND_AFTER = timedelta(hours=24)
 
 
@@ -332,30 +426,40 @@ def failure_key(message: str) -> str:
     return re.sub(r"\d+", "#", message.strip().splitlines()[-1] if message.strip() else "")
 
 
-def report_failure(discord: Discord, title: str, message: str, dry_run: bool) -> None:
+def report_failure(discord: Discord, title: str, message: str, check_only: bool, dry_run: bool) -> None:
     path = state_dir() / "failure.json"
     last = json.loads(path.read_text()) if path.is_file() else None
     now = datetime.now(timezone.utc)
     key = failure_key(message)
-    same = last and last.get("key") == key
-    if same and now - datetime.fromisoformat(last["notified"]) < FAILURE_REMIND_AFTER:
+    record = {"key": key, "since": last["since"] if last else now.isoformat(),
+              "count": (last.get("count", 1) if last else 0) + 1,
+              "notified": last.get("notified") if last else None}
+
+    if check_only and not record["notified"] and record["count"] < CHECK_ALERT_AFTER:
+        print(f"(check failure {record['count']} of {CHECK_ALERT_AFTER} in a row before alerting)",
+              file=sys.stderr)
+    elif (record["notified"] and last.get("key") == key
+          and now - datetime.fromisoformat(record["notified"]) < FAILURE_REMIND_AFTER):
         print("(same failure as already reported; not notifying again yet)", file=sys.stderr)
-        return
-    discord.send(f"{title} (still failing)" if same else title, f"```\n{message[-3800:]}\n```", COLOUR_FAIL)
+    else:
+        repeat = record["notified"] and last.get("key") == key
+        discord.send(f"{title} (still failing)" if repeat else title,
+                     f"```\n{message[-3800:]}\n```", COLOUR_FAIL)
+        record["notified"] = now.isoformat()
     if not dry_run:
-        write_json(path, {"key": key, "notified": now.isoformat(),
-                          "since": last["since"] if same else now.isoformat()})
+        write_json(path, record)
 
 
 def report_recovery(discord: Discord) -> None:
     path = state_dir() / "failure.json"
     if not path.is_file():
         return
-    since = json.loads(path.read_text()).get("since", "?")
-    print("Recovered from the earlier failure.")
-    discord.send("gamedata-watch recovered", f"Running normally again (failing since {since[:16]} UTC).",
-                 COLOUR_OK)
+    record = json.loads(path.read_text())
     path.unlink()
+    if record.get("notified"):
+        print("Recovered from the earlier failure.")
+        discord.send("gamedata-watch recovered",
+                     f"Running normally again (failing since {record.get('since', '?')[:16]} UTC).", COLOUR_OK)
 
 
 def main():
@@ -379,17 +483,17 @@ def main():
         return
 
     try:
-        check(args, discord)
+        settled = check(args, discord)
     except WatchError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        report_failure(discord, "gamedata-watch failed", str(e), args.dry_run)
+        report_failure(discord, "gamedata-watch failed", str(e), e.check, args.dry_run)
         sys.exit(1)
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)
-        report_failure(discord, "gamedata-watch crashed", tb, args.dry_run)
+        report_failure(discord, "gamedata-watch crashed", tb, False, args.dry_run)
         sys.exit(1)
-    if not args.dry_run:
+    if settled and not args.dry_run:
         report_recovery(discord)
 
 

@@ -26,9 +26,18 @@ With a webhook configured, it posts:
 - **New game data upstream**: the changed folders, with the sync run started
 - **Game data sync finished**: the run's result and the commit it pushed
   (yellow if the run committed nothing)
-- **gamedata-watch failed / crashed**: any error. The same failure repeating
-  is reported once, then once a day (**still failing**); the next clean run
-  posts **recovered**.
+- **Retrying game data sync**: a failed sync run is dispatched once more on the
+  next check
+- **gamedata-watch failed / crashed**: a failed dispatch or sync run, at once.
+  Errors while only checking (a DNS or GitHub blip) are reported only after 3
+  checks in a row (~30 minutes). The same failure repeating is reported once,
+  then once a day (**still failing**).
+- **recovered**: the first clean check after a reported failure, once nothing
+  is pending.
+
+A sync stays pending until a run of the workflow succeeds. After two failed
+attempts it stops dispatching and reports it as failing; it clears when any
+run succeeds -- one you dispatch by hand, or the weekly backstop.
 
 Each message can @-mention one user (`DISCORD_PING_USER`). Mentions are
 locked to that user, so text such as `@everyone` in an error never pings.
@@ -88,8 +97,14 @@ the change, a new run of "Sparse Checkout and Sync JSONs" should appear, and
 (with Discord set up) both messages should arrive. Its sync will usually
 commit nothing, as the data is already current.
 
-`python3 gamedata-watch.py --dry-run` (as any user, no token needed) checks
-upstream and prints what it would do, including the Discord messages.
+To see what the service would do next, without changing anything:
+
+```bash
+sudo STATE_DIRECTORY=/var/lib/private/gamedata-watch python3 /opt/gamedata-watch/gamedata-watch.py --dry-run
+```
+
+It needs the service's state directory (root-only, hence `sudo`); without it, a
+dry run has no state to compare against and always reports a first run.
 
 ### Operating
 
