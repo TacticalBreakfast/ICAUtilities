@@ -16,7 +16,8 @@ already triggers on the sync's commit.
             ArknightsGuideAssets only, Actions: read and write)
   state     $STATE_DIRECTORY/state.json: the last-seen commit ids, plus a
             pending sync while one hasn't succeeded yet; failure.json: the
-            failure being tracked for notifications
+            failure being tracked for notifications; token.json: the daily
+            token check and expiry warnings sent
   log       stdout/stderr (the systemd journal). Quiet when nothing changed.
   Discord   optional; posts when upstream changes, with the sync run's result,
             and on any failure. Off unless a webhook URL is configured.
@@ -32,11 +33,16 @@ as failing until some run succeeds.
 
 Any failure exits non-zero and is reported to Discord, once and then once a
 day while the same failure continues; a "recovered" message follows once the
-checks are clean and nothing is pending. Errors while only *checking*
-(any lookup: upstream commits, the sync's runs and commits, including waiting
-on a run just dispatched) are usually a network or GitHub blip, so they're
-reported only after CHECK_ALERT_AFTER in a row; a failed dispatch or a sync run
-that finishes unsuccessfully is reported at once.
+checks are clean and nothing is pending. A transient error
+while only *checking* -- a timeout, dropped connection, GitHub 5xx or rate
+limit on any lookup, including waiting on a run just dispatched -- is reported
+only after CHECK_ALERT_AFTER in a row. Everything else is reported at once: a
+failed dispatch, a sync run that finishes unsuccessfully, and errors that don't
+fix themselves (401 bad/expired token, 403 missing permission, 404 moved).
+
+Once a day the token is checked with one request: an expired or revoked one
+is reported then (not only at the next upstream change), and a warning is
+posted 14, 3 and 1 days before its expiry date.
 
 Secrets are files, read from $CREDENTIALS_DIRECTORY (systemd LoadCredential):
 
@@ -90,6 +96,10 @@ POLL_INTERVAL = 20
 MAX_SYNC_ATTEMPTS = 2
 # Consecutive check-only failures before they're reported (~30 minutes).
 CHECK_ALERT_AFTER = 3
+# The token is checked once a day (one request), and a warning posted as its
+# expiry date comes within each of these many days.
+TOKEN_CHECK_EVERY = timedelta(hours=24)
+TOKEN_WARN_DAYS = (14, 3, 1)
 
 API = "https://api.github.com"
 USER_AGENT = "gamedata-watch (+https://github.com/TacticalBreakfast/ICAUtilities)"
@@ -182,13 +192,20 @@ class Discord:
 
 # ---------------------------------------------------------------- GitHub
 
-def request(method: str, url: str, token: str | None = None, body: dict | None = None):
-    """Errors become WatchError. Those from a GET -- every lookup: upstream
-    commits, the sync's runs and commits -- are marked check-only, so a brief
-    outage is reported only if it persists; the POST (the dispatch) isn't.
-    After a dispatch that's safe because the sync stays pending: if waiting
-    on its run fails, the next check reads the run's real result."""
-    check = method == "GET"
+def request(method: str, url: str, token: str | None = None, body: dict | None = None,
+            response_headers: dict | None = None):
+    """Errors become WatchError. A *transient* error -- a timeout or dropped
+    connection, HTTP 5xx, rate limiting -- on a GET (every lookup: upstream
+    commits, the sync's runs and commits, the token check) is marked
+    check-only, so a brief outage is reported only if it persists. Anything
+    else is reported at once: errors that don't fix themselves (401 bad or
+    expired token, 403 missing permission, 404 moved or renamed, other 4xx),
+    and any error on the POST (the dispatch). Check-only is safe after a
+    dispatch because the sync stays pending: if waiting on its run fails, the
+    next check reads the run's real result.
+
+    `response_headers`, if given, is filled with the reply's headers."""
+    on_get = method == "GET"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT,
                "X-GitHub-Api-Version": "2022-11-28"}
     if token:
@@ -198,23 +215,27 @@ def request(method: str, url: str, token: str | None = None, body: dict | None =
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
+            if response_headers is not None:
+                response_headers.update({k.lower(): v for k, v in resp.headers.items()})
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
-        if e.code in (403, 429) and e.headers.get("x-ratelimit-remaining") == "0":
+        rate_limited = e.code == 429 or (e.code == 403 and e.headers.get("x-ratelimit-remaining") == "0")
+        if rate_limited:
             reset = e.headers.get("x-ratelimit-reset")
             when = datetime.fromtimestamp(int(reset), timezone.utc).strftime("%H:%M UTC") if reset else "?"
             detail = f"rate limited until {when} -- {detail}"
         elif e.code == 401:
             detail = f"bad credentials (token expired or revoked?) -- {detail}"
-        raise WatchError(f"{method} {url} -> HTTP {e.code}: {detail}", check) from None
+        transient = rate_limited or e.code >= 500
+        raise WatchError(f"{method} {url} -> HTTP {e.code}: {detail}", on_get and transient) from None
     except urllib.error.URLError as e:
-        raise WatchError(f"{method} {url} -> {e.reason}", check) from None
+        raise WatchError(f"{method} {url} -> {e.reason}", on_get) from None
     except (OSError, http.client.HTTPException) as e:
         # urllib wraps only a failure to connect in URLError; a timeout or a
         # dropped connection while waiting for or reading the reply arrives
         # raw (TimeoutError, ConnectionResetError, RemoteDisconnected, ...).
-        raise WatchError(f"{method} {url} -> {type(e).__name__}: {e}", check) from None
+        raise WatchError(f"{method} {url} -> {type(e).__name__}: {e}", on_get) from None
 
 
 def latest_commits() -> dict:
@@ -424,6 +445,57 @@ def sync(discord: Discord, state_file: Path, current: dict, changed: list, attem
                  [("Sync run", f"[{conclusion}]({run['html_url']})"), ("Result", result)])
 
 
+def parse_expiry(value: str) -> datetime | None:
+    """GitHub's github-authentication-token-expiration header, e.g.
+    '2027-01-08 21:00:00 UTC' (or with a numeric offset)."""
+    for fmt in ("%Y-%m-%d %H:%M:%S %Z", "%Y-%m-%d %H:%M:%S %z"):
+        try:
+            t = datetime.strptime(value.strip(), fmt)
+            return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    try:
+        t = datetime.fromisoformat(value.strip())
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def check_token(discord: Discord) -> None:
+    """Once a day: one request with the token, so an expired or revoked token
+    is reported within a day even when there's nothing to sync, and a warning
+    is posted as its expiry date approaches. State in token.json."""
+    path = state_dir() / "token.json"
+    record = json.loads(path.read_text()) if path.is_file() else {}
+    now = datetime.now(timezone.utc)
+    if record.get("checked") and now - datetime.fromisoformat(record["checked"]) < TOKEN_CHECK_EVERY:
+        return
+
+    headers = {}
+    request("GET", f"{API}/repos/{TARGET}", github_token(), response_headers=headers)  # 401 if expired
+    raw = headers.get("github-authentication-token-expiration")
+    expiry = parse_expiry(raw) if raw else None
+    if raw and not expiry:
+        print(f"WARNING: couldn't read the token's expiry date: {raw!r}", file=sys.stderr)
+    if (expiry and expiry.isoformat()) != record.get("expiry"):
+        record = {"expiry": expiry and expiry.isoformat(), "warned": []}  # new or renewed token
+
+    if expiry:
+        days_left = (expiry - now).total_seconds() / 86400
+        due = [d for d in TOKEN_WARN_DAYS if days_left <= d and d not in record["warned"]]
+        if due:
+            when = expiry.strftime("%Y-%m-%d %H:%M UTC")
+            print(f"Token expires {when} ({days_left:.1f} days).")
+            discord.send("GitHub token expiring soon",
+                         f"The gamedata-watch token expires **{when}** (in {max(days_left, 0):.0f} "
+                         f"day{'s' if round(days_left) != 1 else ''}). Regenerate it (Settings → Developer "
+                         f"settings → Fine-grained tokens → Regenerate) and replace "
+                         f"`/etc/credstore/gamedata-watch.token`.", COLOUR_WARN)
+            record["warned"] += due
+    record["checked"] = now.isoformat()
+    write_json(path, record)
+
+
 # Failure notifications, tracked in failure.json:
 #  - a check-only error is reported once it has happened CHECK_ALERT_AFTER
 #    runs in a row (counting any failure), anything else at once;
@@ -498,6 +570,8 @@ def main():
 
     try:
         settled = check(args, discord)
+        if not args.dry_run:
+            check_token(discord)
     except WatchError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         report_failure(discord, "gamedata-watch failed", str(e), e.check, args.dry_run)

@@ -28,10 +28,13 @@ With a webhook configured, it posts:
   (yellow if the run committed nothing)
 - **Retrying game data sync**: a failed sync run is dispatched once more on the
   next check
-- **gamedata-watch failed / crashed**: a failed dispatch or sync run, at once.
-  Errors while only checking (a DNS or GitHub blip) are reported only after 3
-  checks in a row (~30 minutes). The same failure repeating is reported once,
-  then once a day (**still failing**).
+- **gamedata-watch failed / crashed**: at once for a failed dispatch, a sync
+  run that failed, or an error that won't fix itself (401 bad/expired token,
+  403 missing permission, 404 moved or renamed). Brief outages while checking
+  -- a timeout, dropped connection, GitHub 5xx or rate limit -- are reported
+  only after 3 checks in a row (~30 minutes). The same failure repeating is
+  reported once, then once a day (**still failing**).
+- **GitHub token expiring soon**: 14, 3 and 1 days before the token expires.
 - **recovered**: the first clean check after a reported failure, once nothing
   is pending.
 
@@ -50,8 +53,13 @@ Fine-grained tokens.
 - Resource owner: TacticalBreakfast
 - Repository access: only `ArknightsGuideAssets`
 - Permissions: Actions → Read and write (Metadata: read is added automatically)
-- Expiration: set one and note the renewal date. An expired token shows as
-  HTTP 401 in the log; the weekly backstop keeps data flowing meanwhile.
+- Expiration: set one. The script checks the token once a day and posts a
+  Discord warning 14, 3 and 1 days before it expires, and an alert if it has
+  expired or been revoked. The weekly backstop keeps data flowing meanwhile.
+  Renewing: the token's page → Regenerate, then replace the file below.
+- Phase 2 (updating the site's submodule) will need the same permission on
+  `IronCarrotArchives` too; a token's repositories can be edited later without
+  changing its value.
 
 ### Install (Ubuntu, needs only the stock `python3`)
 
