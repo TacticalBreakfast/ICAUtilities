@@ -12,9 +12,18 @@ ExecStart=/usr/bin/python3 /opt/gamedata-watch/gamedata-watch.py
 DynamicUser=yes
 # Kept across runs at /var/lib/gamedata-watch, readable only by the service.
 StateDirectory=gamedata-watch
-# Root-owned token file, handed to this service only, at
-# $CREDENTIALS_DIRECTORY/token.
-LoadCredential=token:/etc/gamedata-watch/token
+# Root-owned secret files in systemd's credential store, /etc/credstore/,
+# handed to this service only, at $CREDENTIALS_DIRECTORY/<name>. Named without
+# a path, a missing one isn't fatal: the Discord webhook is optional (no file,
+# no notifications) and the script reports a missing token itself.
+LoadCredential=gamedata-watch.token
+LoadCredential=gamedata-watch.discord_webhook
+# Plain settings (DISCORD_PING_USER), kept outside this file so updating the
+# unit doesn't overwrite them. Optional.
+EnvironmentFile=-/etc/gamedata-watch/gamedata-watch.env
+# After a dispatch the script waits for the sync run (about 2 minutes, at
+# most ~45). The timer doesn't start a second copy while this one runs.
+TimeoutStartSec=50min
 
 # Hardening: the script only needs the network and its state directory.
 ProtectSystem=strict

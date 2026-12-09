@@ -7,13 +7,31 @@ GitHub Actions (on the home server).
 
 Polls ArknightsAssets/ArknightsGamedata every 10 minutes for new commits to
 the EN/CN/JP `gamedata/excel` folders and, when one appears, dispatches
-`sparse_sync_jsons.yml` in ArknightsGuideAssets. That workflow keeps a weekly
-cron as a backstop in case this box is down.
+`sparse_sync_jsons.yml` in ArknightsGuideAssets, waits for the run and reports
+the result. That workflow keeps a weekly cron as a backstop in case this box is
+down.
 
-Reads are anonymous (public repo). The only authenticated call is the
-dispatch, made with a TacticalBreakfast token that exists only in a root-owned
-file on the server. The service runs as a systemd `DynamicUser`, so it never
-sees any real account's git/gh configuration.
+Upstream reads are anonymous (public repo). The dispatch and the run/commit
+lookups use a TacticalBreakfast token that exists only in a root-owned file on
+the server. The service runs as a systemd `DynamicUser`, so it never sees any
+real account's git/gh configuration.
+
+The journal (`journalctl -u gamedata-watch`) is quiet unless something
+happened: upstream changes, dispatches, run results and errors.
+
+### Discord notifications (optional)
+
+With a webhook configured, it posts:
+
+- **New game data upstream**: the changed folders, with the sync run started
+- **Game data sync finished**: the run's result and the commit it pushed
+  (yellow if the run committed nothing)
+- **gamedata-watch failed / crashed**: any error. The same failure repeating
+  is reported once, then once a day (**still failing**); the next clean run
+  posts **recovered**.
+
+Each message can @-mention one user (`DISCORD_PING_USER`). Mentions are
+locked to that user, so text such as `@everyone` in an error never pings.
 
 ### Token
 
@@ -37,8 +55,9 @@ to update. From the clone:
 sudo install -D -m 755 gamedata-watch/gamedata-watch.py /opt/gamedata-watch/gamedata-watch.py
 sudo install -m 644 gamedata-watch/gamedata-watch.service gamedata-watch/gamedata-watch.timer /etc/systemd/system/
 
-sudo install -d -m 700 /etc/gamedata-watch
-sudo sh -c 'umask 077; cat > /etc/gamedata-watch/token'   # paste the token, Enter, Ctrl-D
+# Secrets live in systemd's credential store, root-only.
+sudo install -d -m 700 /etc/credstore
+sudo sh -c 'umask 077; cat > /etc/credstore/gamedata-watch.token'   # paste the token, Enter, Ctrl-D
 
 sudo systemctl daemon-reload
 sudo systemctl start gamedata-watch.service    # first run: records the current commits only
@@ -46,9 +65,31 @@ journalctl -u gamedata-watch -n 20             # should say "First run: ..."
 sudo systemctl enable --now gamedata-watch.timer
 ```
 
+To add Discord (any time; the next run picks it up):
+
+```bash
+# Channel → Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL
+sudo sh -c 'umask 077; cat > /etc/credstore/gamedata-watch.discord_webhook'   # paste the URL, Enter, Ctrl-D
+
+# Optional ping: Discord Developer Mode → right-click your name → Copy User ID
+sudo install -d -m 755 /etc/gamedata-watch
+sudo install -m 644 gamedata-watch/gamedata-watch.env.example /etc/gamedata-watch/gamedata-watch.env
+sudoedit /etc/gamedata-watch/gamedata-watch.env                                # set DISCORD_PING_USER=
+
+# Send a test message
+sudo GAMEDATA_WATCH_DISCORD_WEBHOOK_FILE=/etc/credstore/gamedata-watch.discord_webhook \
+     DISCORD_PING_USER="$(sed -n 's/^DISCORD_PING_USER=//p' /etc/gamedata-watch/gamedata-watch.env)" \
+     python3 /opt/gamedata-watch/gamedata-watch.py --test-notify
+```
+
 To test the dispatch end to end, edit `/var/lib/private/gamedata-watch/state.json`
 (as root), change one commit id, and start the service again: it should report
-the change and a new run of "Sparse Checkout and Sync JSONs" should appear.
+the change, a new run of "Sparse Checkout and Sync JSONs" should appear, and
+(with Discord set up) both messages should arrive. Its sync will usually
+commit nothing, as the data is already current.
+
+`python3 gamedata-watch.py --dry-run` (as any user, no token needed) checks
+upstream and prints what it would do, including the Discord messages.
 
 ### Operating
 
@@ -61,8 +102,8 @@ sudo systemctl disable --now gamedata-watch.timer   # stop it
 Updating: re-run the `install` lines for the changed files, then
 `sudo systemctl daemon-reload` if a unit file changed.
 
-Replacing the token: overwrite `/etc/gamedata-watch/token` the same way; the
-next run picks it up.
+Replacing the token or webhook: overwrite its file in `/etc/credstore/` the
+same way; the next run picks it up. Removing the webhook file turns Discord off.
 
 If the sync workflow's sparse-checkout folders change, update `PATHS` in the
 script to match.
