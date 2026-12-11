@@ -14,7 +14,7 @@ the others:
             sparse_sync.yml copies. A client update arrives in segments over
             up to ~4 hours, so a change to our folders waits until the update
             is complete -- a "segment hot_update_list" or final "N/N" commit,
-            or QUIET_PERIOD with no new commit (some updates never finish) --
+            or 2 hours with no new commit (some updates never finish) --
             then dispatches sparse_sync.yml.
   site      ArknightsGuideAssets' newest commit on main against
             IronCarrotArchives' assets/game_img submodule pointer. When they
@@ -108,7 +108,10 @@ IMAGES_WORKFLOW = "sparse_sync.yml"
 # always total/total).
 UPDATE_DONE_RE = re.compile(r"segment (?:hot_update_list|(\d+)/\1)\s*$")
 # An update with no completion commit counts as done after this long quiet.
-QUIET_PERIOD = timedelta(hours=1)
+# Gaps of an hour between segments happen (Dec 2 2026: 60 min 12 s), so an
+# hour would sync some updates twice; only updates that never finish (rare)
+# wait this long.
+QUIET_PERIOD = timedelta(hours=2)
 
 SITE = "TacticalBreakfast/IronCarrotArchives"
 SITE_REF = "main"
@@ -126,6 +129,10 @@ SYNC_COMMIT_PREFIX = "Auto-sync"
 
 # Dispatches per change, the first included, before reporting it as failing.
 MAX_ATTEMPTS = 2
+# A cancelled site build doesn't use up an attempt -- hugo.yaml's concurrency
+# group cancels a queued build when a newer one (e.g. a push) queues behind
+# it -- but only this many times per change, so repeated manual cancels stop.
+MAX_CANCELLED = 3
 # A dispatched run that hasn't appeared after this long counts as failed; one
 # that hasn't finished after RUN_FINISH_TIMEOUT is reported (and still followed).
 RUN_APPEAR_TIMEOUT = timedelta(minutes=15)
@@ -283,8 +290,9 @@ def commit_time(commit: dict) -> datetime:
 
 
 def ago(t: datetime) -> str:
-    minutes = int((now() - t).total_seconds() // 60)
-    return f"{minutes} min" if minutes < 120 else f"{minutes / 60:.1f} h"
+    # Always minutes: failure messages are compared ignoring numbers, so a
+    # change of unit would make a repeat look like a new failure.
+    return f"{int((now() - t).total_seconds() // 60)} min"
 
 
 class GitHub:
@@ -645,6 +653,20 @@ class SiteWatch:
             if status == "success" and pointer == pending["target"]:
                 del st["pending"]
                 self.report_done(ctx, pending, run)
+            elif pointer == pending["target"] or target != pending["target"]:
+                # Failed, but no longer matters: the site reached that commit
+                # another way, or a newer assets commit replaces it (handled
+                # below like any other).
+                print(f"{self.label}: the run for {pending['target'][:7]} didn't succeed, but "
+                      + ("the site is on it anyway." if pointer == pending["target"]
+                         else f"assets has moved on to {target[:7]}; dropping it."))
+                del st["pending"]
+            elif run and run["conclusion"] == "cancelled" and pending.get("cancelled", 0) < MAX_CANCELLED:
+                print(f"{self.label}: {run['html_url']} was cancelled (a newer build queued in the "
+                      "same concurrency group?); dispatching again.")
+                self.start(ctx, st, target, pointer, pending["attempts"], pending,
+                           cancelled=pending.get("cancelled", 0) + 1)
+                return False
             else:
                 if status == "success":
                     why = "the run succeeded, but the submodule pointer didn't move (did its bot commit fail to push?)"
@@ -653,7 +675,7 @@ class SiteWatch:
                 else:
                     why = "no run appeared"
                 pending["last_run"] = run and run["html_url"]
-                if pending["attempts"] < MAX_ATTEMPTS and pending["target"] == target and pointer != target:
+                if pending["attempts"] < MAX_ATTEMPTS:
                     print(f"{self.label}: {why}; retrying.")
                     self.start(ctx, st, target, pointer, pending["attempts"] + 1, pending)
                     return False
@@ -698,13 +720,15 @@ class SiteWatch:
         return False
 
     def start(self, ctx: Context, st: dict, target: str, pointer: str, attempt: int,
-              previous: dict | None = None) -> None:
+              previous: dict | None = None, cancelled: int = 0) -> None:
         since = now() - timedelta(seconds=30)  # allow for clock skew
         ctx.gh.dispatch(SITE, SITE_WORKFLOW, SITE_REF, {"assets_ref": target})
         st["pending"] = {"since": iso(since), "attempts": attempt, "target": target,
                          "from": previous["from"] if previous else pointer, "run": None}
+        if cancelled:
+            st["pending"]["cancelled"] = cancelled
         ctx.save()  # before anything else can fail: never dispatch twice
-        if attempt > 1:
+        if attempt > 1 and not cancelled:
             ctx.discord.send(f"Retrying site update (attempt {attempt} of {MAX_ATTEMPTS})",
                              self.changes(st["pending"]), COLOUR_INFO,
                              [("Previous run", previous.get("last_run") or "*(none appeared)*")])

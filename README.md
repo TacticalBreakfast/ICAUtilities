@@ -15,7 +15,7 @@ Three independent watches:
   ArknightsAssets/ArknightsAssets2's `cn` branch → once the upstream update is
   complete, dispatches `sparse_sync.yml`. Upstream publishes a client update in
   segments over up to ~4 hours; it's complete at its `segment hot_update_list`
-  (or final `N/N`) commit, or after an hour with no new commit. Only the
+  (or final `N/N`) commit, or after two hours with no new commit. Only the
   branch's newest commit is checked each time; the folders only when it moved.
 - **Site:** when ArknightsGuideAssets' newest commit differs from
   IronCarrotArchives' `assets/game_img` submodule pointer, the commit is at
@@ -69,7 +69,10 @@ A dispatch stays pending until its run succeeds. After two failed attempts it
 stops dispatching and reports it as failing. A sync clears when any run of its
 workflow succeeds -- one you dispatch by hand, or the weekly backstop. A site
 update clears when the site's pointer reaches that commit, or when a newer
-assets commit arrives (which is tried afresh).
+assets commit arrives (which is tried afresh, without an alert). A cancelled
+site build -- `hugo.yaml`'s concurrency group cancels a queued build when
+another queues behind it, e.g. after a push -- is dispatched again without
+counting as a failed attempt, up to 3 times.
 
 Each message can @-mention one user (`DISCORD_PING_USER`). Mentions are
 locked to that user, so text such as `@everyone` in an error never pings.
@@ -133,7 +136,7 @@ report the change and dispatch the sync ("Sparse Checkout and Sync JSONs" or
 "Sparse Checkout and Sync"); a later check reports the result. The sync will
 usually commit nothing, as the data is already current. An image change
 dispatches at once only if the upstream branch's newest commit is a completed
-update (it usually is); otherwise it waits up to an hour.
+update (it usually is); otherwise it waits up to two hours.
 
 The site watch has no state to edit: it compares the two repositories, so it
 acts on the next real assets commit. To test it sooner, dispatch "Build and
