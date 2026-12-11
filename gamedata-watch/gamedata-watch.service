@@ -1,5 +1,5 @@
 [Unit]
-Description=Dispatch ArknightsGuideAssets' JSON sync when upstream game data changes
+Description=Dispatch ArknightsGuideAssets' syncs and the site update when upstream game data changes
 Wants=network-online.target
 After=network-online.target
 
@@ -21,9 +21,9 @@ LoadCredential=gamedata-watch.discord_webhook
 # Plain settings (DISCORD_PING_USER), kept outside this file so updating the
 # unit doesn't overwrite them. Optional.
 EnvironmentFile=-/etc/gamedata-watch/gamedata-watch.env
-# After a dispatch the script waits for the sync run (about 2 minutes, at
-# most ~45). The timer doesn't start a second copy while this one runs.
-TimeoutStartSec=50min
+# A run only makes a few requests: it never waits for a workflow run (later
+# runs check the result). The timer doesn't start a second copy while one runs.
+TimeoutStartSec=8min
 
 # Hardening: the script only needs the network and its state directory.
 ProtectSystem=strict

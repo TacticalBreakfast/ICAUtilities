@@ -1,5 +1,5 @@
 [Unit]
-Description=Check upstream game data every 10 minutes
+Description=Check upstream game data and the site every 10 minutes
 
 [Timer]
 OnCalendar=*:0/10
